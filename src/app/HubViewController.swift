@@ -353,6 +353,8 @@ final class SitePillControl: UIControl {
 // MARK: - Main Multi-WebView Hub View Controller (UIKit)
 
 final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+    private static var didLogUnlockedWebKitFeatures = false
+
     private let config: AppConfig
     private let runtime = HubRuntimeState()
 
@@ -1699,6 +1701,11 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         cfg.defaultWebpagePreferences.preferredContentMode = .mobile
         JWBridgeApplyWebpageLockdownPreference(cfg.defaultWebpagePreferences, lockdownOn)
         let unlockedCount = lockdownOn ? 0 : Int(JWBridgeUnlockExperimentalWebKitFeatures(cfg.preferences))
+        if !lockdownOn && !HubViewController.didLogUnlockedWebKitFeatures {
+            HubViewController.didLogUnlockedWebKitFeatures = true
+            let keys = JWBridgeLastUnlockedExperimentalFeatureKeys().joined(separator: ", ")
+            JWLog("WEBKIT", "Unlocked \(unlockedCount) features: [\(keys)]")
+        }
 
         if !isPure {
             let proxy = WeakScriptMessageProxy(target: self)

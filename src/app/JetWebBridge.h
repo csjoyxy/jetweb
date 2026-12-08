@@ -51,6 +51,7 @@ FOUNDATION_EXPORT void JWBridgeRegisterLockdownConfigChangedHandler(void (^handl
 FOUNDATION_EXPORT void JWBridgeApplyWebpageLockdownPreference(WKWebpagePreferences * _Nullable prefs,
                                                               BOOL lockdownEnabled);
 FOUNDATION_EXPORT NSInteger JWBridgeUnlockExperimentalWebKitFeatures(WKPreferences * _Nullable prefs);
+FOUNDATION_EXPORT NSArray<NSString *> *JWBridgeLastUnlockedExperimentalFeatureKeys(void);
 FOUNDATION_EXPORT void JWBridgeConfigureWebViewModernExtras(WKWebView * _Nullable webView);
 
 FOUNDATION_EXPORT NSDictionary<NSString *, NSString *> *JWBridgeExtractLeafCertInfo(SecTrustRef trust);

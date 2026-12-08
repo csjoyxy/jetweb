@@ -676,14 +676,23 @@ void JWBridgeApplyWebpageLockdownPreference(WKWebpagePreferences *prefs, BOOL lo
     }
 }
 
+static NSArray<NSString *> *sLastUnlockedFeatureKeys = nil;
+
+NSArray<NSString *> *JWBridgeLastUnlockedExperimentalFeatureKeys(void) {
+    @synchronized([WKPreferences class]) {
+        return sLastUnlockedFeatureKeys ?: @[];
+    }
+}
+
 NSInteger JWBridgeUnlockExperimentalWebKitFeatures(WKPreferences *prefs) {
     if (!prefs) return 0;
 
     static NSSet<NSString *> *sTargetKeys = nil;
     static dispatch_once_t onceKeys;
     dispatch_once(&onceKeys, ^{
+        // Keep production-stable or beneficial WebKit features while excluding unfinished iOS 16.4
+        // flags that conflict with WebCompatEngine or break SPA async hydration / requestIdleCallback.
         sTargetKeys = [NSSet setWithArray:@[
-            @"RequestIdleCallback",
             @"OffscreenCanvas",
             @"OffscreenCanvasInWorkers",
             @"CSSSubgrid",
@@ -692,19 +701,10 @@ NSInteger JWBridgeUnlockExperimentalWebKitFeatures(WKPreferences *prefs) {
             @"WebCodecs",
             @"ImportMaps",
             @"ConstructableStylesheets",
-            @"BroadcastChannelOriginPartitioning",
-            @"HTMLPopoverAttribute",
-            @"PopoverAttribute",
-            @"CSSNesting",
-            @"CSSScopedStyle",
-            @"CSSScopeAtRule",
-            @"CSSLightDark",
-            @"CSSStartingStyle",
             @"CSSRelativeColorSyntax",
             @"LazyImageLoading",
             @"StorageAccessAPI",
-            @"UserActivationAPI",
-            @"DialogElement"
+            @"UserActivationAPI"
         ]];
     });
 
@@ -749,7 +749,7 @@ NSInteger JWBridgeUnlockExperimentalWebKitFeatures(WKPreferences *prefs) {
                 featKey = nil;
             }
             if (![featKey isKindOfClass:[NSString class]] || featKey.length == 0) continue;
-            // UnifiedWebPreferences.yaml keys usually carry an "Enabled" suffix (e.g. CSSNestingEnabled)
+            // UnifiedWebPreferences.yaml keys usually carry an "Enabled" suffix (e.g. CSSSubgridEnabled)
             NSString *baseKey = ([featKey hasSuffix:@"Enabled"] && featKey.length > 7)
                 ? [featKey substringToIndex:(featKey.length - 7)]
                 : featKey;
@@ -768,6 +768,11 @@ NSInteger JWBridgeUnlockExperimentalWebKitFeatures(WKPreferences *prefs) {
                 }
             }
         }
+    }
+
+    NSArray<NSString *> *sortedKeys = [[alreadyEnabled allObjects] sortedArrayUsingSelector:@selector(compare:)];
+    @synchronized([WKPreferences class]) {
+        sLastUnlockedFeatureKeys = sortedKeys;
     }
 
     return unlockedCount;
