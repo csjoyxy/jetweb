@@ -2507,6 +2507,7 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             let compact = out.trimmingCharacters(in: .whitespacesAndNewlines)
                 .replacingOccurrences(of: "\n", with: " | ")
             let hasTransition = compact.contains("COOL_ON")
+                || compact.contains("COOL_NICE")
                 || compact.contains("COOL_OFF")
                 || compact.contains("COOL_ERR")
             if forceLog || code != 0 || hasTransition {
@@ -2577,8 +2578,8 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             let toastText: String
             if enabled {
                 toastText = curSite.pureMode
-                    ? "「\(title)」已开启冷静模式（纯净模式：仅小核调度）"
-                    : "「\(title)」已开启冷静节能（小核调度+30帧）"
+                    ? "「\(title)」已开启冷静节能（纯净模式：流畅小核）"
+                    : "「\(title)」已开启冷静节能（流畅小核+30帧）"
             } else {
                 toastText = "「\(title)」已恢复全速性能"
             }
@@ -3900,6 +3901,9 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
                           self.tabSwitchSeq == seq,
                           UIApplication.shared.applicationState == .active else { return }
                     self.scheduleApplyProtectionAsync(completion: nil)
+                    if sec == 2.2 {
+                        self.syncCoolModeThrottlesForAwakeSites(reason: "wave-2s", forceLog: false)
+                    }
                 }
             }
         }

@@ -2376,11 +2376,20 @@ enum WebScripts {
         var origCAF=g.cancelAnimationFrame.bind(g);
         var coolEnabled=\(initLit);
         var MIN_INTERVAL=30;
+        var INTERACTION_BURST_MS=650;
+        var burstUntilTs=0;
+        var nowFn=(g.performance&&typeof g.performance.now==='function')
+          ?function(){return g.performance.now();}
+          :function(){return Date.now();};
         var nextSynthId=0x40000000;
         var queue=[];
         var queuedMap=Object.create(null);
         var pendingNativeId=0;
         var lastDispatchTs=0;
+
+        function isInInteractionBurst(){
+          return burstUntilTs>0&&nowFn()<burstUntilTs;
+        }
 
         function scheduleFlush(){
           if(pendingNativeId===0){
@@ -2388,10 +2397,25 @@ enum WebScripts {
           }
         }
 
+        function markInteraction(){
+          if(!coolEnabled)return;
+          burstUntilTs=nowFn()+INTERACTION_BURST_MS;
+          if(queue.length>0&&pendingNativeId===0){
+            scheduleFlush();
+          }
+        }
+
+        if(typeof g.addEventListener==='function'){
+          var burstEvs=['pointerdown','touchstart','click','keydown','input'];
+          for(var k=0;k<burstEvs.length;k++){
+            g.addEventListener(burstEvs[k],markInteraction,{capture:true,passive:true});
+          }
+        }
+
         function onFrame(ts){
           pendingNativeId=0;
           if(queue.length===0)return;
-          if(coolEnabled&&lastDispatchTs>0&&(ts-lastDispatchTs)<MIN_INTERVAL){
+          if(coolEnabled&&!isInInteractionBurst()&&lastDispatchTs>0&&(ts-lastDispatchTs)<MIN_INTERVAL){
             pendingNativeId=origRAF(onFrame);
             return;
           }
@@ -2416,7 +2440,7 @@ enum WebScripts {
           if(typeof cb!=='function'){
             return origRAF(cb);
           }
-          if(!coolEnabled&&queue.length===0){
+          if((!coolEnabled||isInInteractionBurst())&&queue.length===0){
             return origRAF(cb);
           }
           var id=nextSynthId++;

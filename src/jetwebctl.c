@@ -27,9 +27,9 @@
  *   6. --release <pid1> [pid2 ...]
  *      关闭 elevated inactive Jetsam 地板保护并将后台进程平滑释放回 0 档，用于全休眠场景节能。
  *   7. --throttle <on|off> <pid1> [pid2 ...]
- *      针对单站点开启「冷静节能模式」时，以 uid=0 通过 setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG)
- *      严格仅将 WebContent 渲染进程调度至能效小核并限制 Turnstile 升频（绝不节流 Host/Networking/GPU），
- *      并通过 proc_pidinfo(PROC_PIDT_SHORTBSDINFO) 实测回读 EXT_DARWINBG / DARWINBG 内核标志位。
+ *      针对单站点开启「冷静节能模式」时，以 uid=0 通过 PRIO_DARWIN_ROLE_TAL_LAUNCH (THREAD_QOS_UTILITY)
+ *      仅将 WebContent 渲染进程调度至能效小核全速运行（不启用 PRIO_DARWIN_BG 饥饿降频、绝不节流
+ *      Host/Networking/GPU），并自动清理残留 DARWIN_BG（若无 APPLICATION 标志则返回 nice=15 兜底）。
  */
 
 #include <stdio.h>
@@ -101,10 +101,20 @@ extern int proc_pid_rusage(int pid, int flavor, rusage_info_t *buffer);
 #ifndef PRIO_DARWIN_BG
 #define PRIO_DARWIN_BG 0x1000
 #endif
+#ifndef PRIO_DARWIN_ROLE
+#define PRIO_DARWIN_ROLE 6
+#endif
+#ifndef PRIO_DARWIN_ROLE_UI_FOCAL
+#define PRIO_DARWIN_ROLE_UI_FOCAL 0x1
+#endif
+#ifndef PRIO_DARWIN_ROLE_TAL_LAUNCH
+#define PRIO_DARWIN_ROLE_TAL_LAUNCH 0x5
+#endif
 
 #define JW_PROC_PIDT_SHORTBSDINFO  13
 #define JW_PROC_FLAG_DARWINBG      0x8000U
 #define JW_PROC_FLAG_EXT_DARWINBG  0x10000U
+#define JW_PROC_FLAG_APPLICATION   0x1000000U
 
 typedef struct jw_proc_bsdshortinfo {
     uint32_t pbsi_pid;
@@ -728,7 +738,7 @@ static int run_memory_trim(int is_deep, int pid_argc, char *pid_argv[]) {
     return 0;
 }
 
-static int read_darwinbg_flags(pid_t pid, int *out_ext_bg, int *out_int_bg) {
+static int read_darwinbg_flags(pid_t pid, int *out_ext_bg, int *out_int_bg, int *out_is_app) {
     if (pid <= 0) {
         errno = EINVAL;
         return -1;
@@ -745,6 +755,41 @@ static int read_darwinbg_flags(pid_t pid, int *out_ext_bg, int *out_int_bg) {
     }
     if (out_int_bg) {
         *out_int_bg = (sbi.pbsi_flags & JW_PROC_FLAG_DARWINBG) ? 1 : 0;
+    }
+    if (out_is_app) {
+        *out_is_app = (sbi.pbsi_flags & JW_PROC_FLAG_APPLICATION) ? 1 : 0;
+    }
+    return 0;
+}
+
+static int read_darwin_role(pid_t pid, int *out_role) {
+    if (pid <= 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    errno = 0;
+    int r = getpriority(PRIO_DARWIN_ROLE, (id_t)pid);
+    if (r == -1 && errno != 0) {
+        return -1;
+    }
+    if (out_role) {
+        *out_role = r;
+    }
+    return 0;
+}
+
+static int read_proc_nice(pid_t pid, int *out_nice) {
+    if (pid <= 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    errno = 0;
+    int n = getpriority(PRIO_PROCESS, (id_t)pid);
+    if (n == -1 && errno != 0) {
+        return -1;
+    }
+    if (out_nice) {
+        *out_nice = n;
     }
     return 0;
 }
@@ -788,27 +833,106 @@ static int run_cpu_throttle(int enable, int pid_argc, char *pid_argv[]) {
 
         int before_ext = -1;
         int before_int = -1;
-        int read_before_ok = (read_darwinbg_flags(pid, &before_ext, &before_int) == 0);
-        if (read_before_ok && before_ext == enable) {
-            printf("COOL_KEEP pid=%d ext=%d int=%d\n", pid_i, before_ext, before_int);
-            continue;
-        }
+        int is_app = -1;
+        (void)read_darwinbg_flags(pid, &before_ext, &before_int, &is_app);
 
-        errno = 0;
-        int rc = setpriority(PRIO_DARWIN_PROCESS, (id_t)pid, enable ? PRIO_DARWIN_BG : 0);
-        int saved_err = (rc != 0) ? errno : 0;
+        int before_role = -1;
+        int role_ok = (read_darwin_role(pid, &before_role) == 0);
+        int before_nice = 0;
+        int nice_ok = (read_proc_nice(pid, &before_nice) == 0);
 
-        int after_ext = -1;
-        int after_int = -1;
-        (void)read_darwinbg_flags(pid, &after_ext, &after_int);
+        if (enable) {
+            if (before_ext == 1) {
+                (void)setpriority(PRIO_DARWIN_PROCESS, (id_t)pid, 0);
+            }
+            if (role_ok && before_role == PRIO_DARWIN_ROLE_TAL_LAUNCH && before_ext == 0) {
+                printf("COOL_KEEP pid=%d role=%d app=%d ext=0\n", pid_i, before_role, is_app);
+                continue;
+            }
 
-        if (rc == 0) {
-            printf("%s pid=%d before=%d after=%d int=%d\n",
-                   enable ? "COOL_ON" : "COOL_OFF",
-                   pid_i, before_ext, after_ext, after_int);
+            errno = 0;
+            int role_rc = setpriority(PRIO_DARWIN_ROLE, (id_t)pid, PRIO_DARWIN_ROLE_TAL_LAUNCH);
+            int role_err = (role_rc != 0) ? errno : 0;
+
+            if (role_rc == 0) {
+                if (nice_ok && before_nice > 0) {
+                    (void)setpriority(PRIO_PROCESS, (id_t)pid, 0);
+                }
+                int after_role = before_role;
+                int after_ext = before_ext;
+                int after_int = before_int;
+                int after_app = is_app;
+                (void)read_darwin_role(pid, &after_role);
+                (void)read_darwinbg_flags(pid, &after_ext, &after_int, &after_app);
+                printf("COOL_ON pid=%d role=%d->%d app=%d ext=%d->%d\n",
+                       pid_i, before_role, after_role, after_app, before_ext, after_ext);
+            } else {
+                if (nice_ok && before_nice == 15 && before_ext == 0) {
+                    printf("COOL_KEEP pid=%d nice=15 role_err=%d app=%d ext=0\n",
+                           pid_i, role_err, is_app);
+                    continue;
+                }
+                errno = 0;
+                int nice_rc = setpriority(PRIO_PROCESS, (id_t)pid, 15);
+                int nice_err = (nice_rc != 0) ? errno : 0;
+
+                int after_nice = before_nice;
+                int after_ext = before_ext;
+                int after_app = is_app;
+                (void)read_proc_nice(pid, &after_nice);
+                (void)read_darwinbg_flags(pid, &after_ext, NULL, &after_app);
+
+                if (nice_rc == 0) {
+                    printf("COOL_NICE pid=%d role_err=%d app=%d nice=%d->%d ext=%d->%d\n",
+                           pid_i, role_err, after_app, before_nice, after_nice, before_ext, after_ext);
+                } else {
+                    printf("COOL_ERR pid=%d mode=on role_err=%d nice_err=%d app=%d ext=%d\n",
+                           pid_i, role_err, nice_err, after_app, after_ext);
+                }
+            }
         } else {
-            printf("COOL_ERR pid=%d mode=%s before=%d after=%d errno=%d\n",
-                   pid_i, enable ? "on" : "off", before_ext, after_ext, saved_err);
+            int need_clear_bg = (before_ext == 1);
+            int need_restore_role = (role_ok && before_role == PRIO_DARWIN_ROLE_TAL_LAUNCH);
+            int need_restore_nice = (nice_ok && before_nice > 0);
+
+            if (!need_clear_bg && !need_restore_role && !need_restore_nice) {
+                printf("COOL_KEEP pid=%d role=%d nice=%d ext=%d\n",
+                       pid_i, before_role, before_nice, before_ext);
+                continue;
+            }
+
+            int any_ok = 0;
+            int last_err = 0;
+            if (need_clear_bg) {
+                errno = 0;
+                if (setpriority(PRIO_DARWIN_PROCESS, (id_t)pid, 0) == 0) any_ok = 1;
+                else last_err = errno;
+            }
+            if (need_restore_role) {
+                errno = 0;
+                if (setpriority(PRIO_DARWIN_ROLE, (id_t)pid, PRIO_DARWIN_ROLE_UI_FOCAL) == 0) any_ok = 1;
+                else last_err = errno;
+            }
+            if (need_restore_nice) {
+                errno = 0;
+                if (setpriority(PRIO_PROCESS, (id_t)pid, 0) == 0) any_ok = 1;
+                else last_err = errno;
+            }
+
+            int after_role = before_role;
+            int after_nice = before_nice;
+            int after_ext = before_ext;
+            (void)read_darwin_role(pid, &after_role);
+            (void)read_proc_nice(pid, &after_nice);
+            (void)read_darwinbg_flags(pid, &after_ext, NULL, NULL);
+
+            if (any_ok) {
+                printf("COOL_OFF pid=%d role=%d->%d nice=%d->%d ext=%d->%d\n",
+                       pid_i, before_role, after_role, before_nice, after_nice, before_ext, after_ext);
+            } else {
+                printf("COOL_ERR pid=%d mode=off errno=%d role=%d nice=%d ext=%d\n",
+                       pid_i, last_err, after_role, after_nice, after_ext);
+            }
         }
     }
     return 0;
