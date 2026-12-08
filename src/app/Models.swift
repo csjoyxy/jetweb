@@ -247,6 +247,8 @@ struct SiteItem: Identifiable, Equatable {
     var lastKnownURL: String
     /// true = 纯净原生模式（零辅助脚本注入，100% 等同自带 Safari 裸 WKWebView）
     var pureMode: Bool
+    /// true = 冷静节能模式（加载后将渲染进程调度至能效小核并开启 30fps 软限帧，大幅降温省电）
+    var coolMode: Bool
 
     init(
         id: String = UUID().uuidString,
@@ -261,7 +263,8 @@ struct SiteItem: Identifiable, Equatable {
         autoHibernateExempt: Bool = false,
         lockdownMode: String = JWConstants.siteLockdownInherit,
         lastKnownURL: String = "",
-        pureMode: Bool = false
+        pureMode: Bool = false,
+        coolMode: Bool = false
     ) {
         self.id = id
         self.title = title
@@ -276,6 +279,7 @@ struct SiteItem: Identifiable, Equatable {
         self.lockdownMode = JWLockdownHelper.normalizeSite(lockdownMode)
         self.lastKnownURL = JWURLHelper.sanitizePersistedURL(lastKnownURL)
         self.pureMode = pureMode
+        self.coolMode = coolMode
     }
 
     var isIsolatedStore: Bool {
@@ -296,6 +300,7 @@ struct SiteItem: Identifiable, Equatable {
         let lockdownMode = JWLockdownHelper.normalizeSite(dict["lockdownMode"] as? String)
         let lastKnownURL = JWURLHelper.sanitizePersistedURL(dict["lastKnownURL"] as? String)
         let pureMode = (dict["pureMode"] as? NSNumber)?.boolValue ?? (dict["pureMode"] as? Bool) ?? false
+        let coolMode = (dict["coolMode"] as? NSNumber)?.boolValue ?? (dict["coolMode"] as? Bool) ?? false
         return SiteItem(
             id: sid,
             title: rawTitle.isEmpty ? url : rawTitle,
@@ -309,7 +314,8 @@ struct SiteItem: Identifiable, Equatable {
             autoHibernateExempt: autoHibernateExempt,
             lockdownMode: lockdownMode,
             lastKnownURL: lastKnownURL,
-            pureMode: pureMode
+            pureMode: pureMode,
+            coolMode: coolMode
         )
     }
 
@@ -326,7 +332,8 @@ struct SiteItem: Identifiable, Equatable {
             "notifyEnabled": notifyEnabled,
             "autoHibernateExempt": autoHibernateExempt,
             "lockdownMode": JWLockdownHelper.normalizeSite(lockdownMode),
-            "pureMode": pureMode
+            "pureMode": pureMode,
+            "coolMode": coolMode
         ]
         let cleanLast = JWURLHelper.sanitizePersistedURL(lastKnownURL)
         if !cleanLast.isEmpty {

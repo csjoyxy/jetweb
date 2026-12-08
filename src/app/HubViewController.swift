@@ -260,7 +260,8 @@ final class SitePillControl: UIControl {
         isolated: Bool,
         hibernated: Bool = false,
         customBand: Int = 0,
-        unread: Bool = false
+        unread: Bool = false,
+        coolMode: Bool = false
     ) {
         isTabActive = active
         isTabHibernated = hibernated
@@ -271,6 +272,7 @@ final class SitePillControl: UIControl {
 
         var tags: [String] = []
         if isolated { tags.append("独") }
+        if coolMode { tags.append("❄") }
         if customBand > 0 { tags.append("\(customBand)") }
         if tags.isEmpty {
             metaBadge.isHidden = true
@@ -420,6 +422,7 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     private var bgEpoch: UInt = 1
     private var fgProtectTimer: Timer?
     private var pendingWaveDebounceWorkItem: DispatchWorkItem?
+    private var coolModeSettleWorkItems: [String: DispatchWorkItem] = [:]
     private var tabSwitchSeq: UInt = 0
 
     private var sessionTrustedCerts: [String: String] = [:]
@@ -469,6 +472,10 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     deinit {
         fgProtectTimer?.invalidate()
         pendingWaveDebounceWorkItem?.cancel()
+        for (_, item) in coolModeSettleWorkItems {
+            item.cancel()
+        }
+        coolModeSettleWorkItems.removeAll()
         pendingURLPersistWorkItem?.cancel()
         toastHideWorkItem?.cancel()
         cssFetchSession?.invalidateAndCancel()
@@ -671,6 +678,9 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         }
         runtime.onLockdownPolicyChanged = { [weak self] in
             self?.syncLockdownModeEnvironment(reason: "user-policy", recreateAffectedWebViews: true)
+        }
+        runtime.onCoolModeChanged = { [weak self] siteId in
+            self?.applyCoolModeChange(forSiteId: siteId, showToast: false)
         }
         runtime.buildDiagnosticHeader = { [weak self] in
             self?.buildDiagnosticHeaderText() ?? ""
@@ -1713,6 +1723,7 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             let proxy = WeakScriptMessageProxy(target: self)
             cfg.userContentController.addUserScript(WebScripts.compatPolyfillScript())
             cfg.userContentController.addUserScript(WebScripts.makeCSSCompatUserScript())
+            cfg.userContentController.addUserScript(WebScripts.coolModeFrameLimiterScript(initialEnabled: site.coolMode))
             cfg.userContentController.addUserScript(WebScripts.inputContrastFixScript())
             cfg.userContentController.addUserScript(WebScripts.diagnosticJSErrorScript())
             cfg.userContentController.addUserScript(WebScripts.conversationMonitorScript())
@@ -1776,7 +1787,7 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
 
         let shortStore = JWDataStoreHelper.isIsolated(normStoreId) ? String(normStoreId.prefix(8)) : "default"
         let effBand = config.effectiveSiteBand(for: site)
-        JWLog("WEBKIT", "Create WebView site=\(site.title) store=\(shortStore) band=\(effBand) lockdown=\(lockdownOn ? "ON" : "EXEMPT") pure=\(isPure ? "ON" : "OFF") ua=\(isPure ? "native" : "safari18") feat=\(unlockedCount) appearance=\(site.appearanceMode)")
+        JWLog("WEBKIT", "Create WebView site=\(site.title) store=\(shortStore) band=\(effBand) lockdown=\(lockdownOn ? "ON" : "EXEMPT") pure=\(isPure ? "ON" : "OFF") cool=\(site.coolMode ? "ON" : "OFF") ua=\(isPure ? "native" : "safari18") feat=\(unlockedCount) appearance=\(site.appearanceMode)")
 
         let savedMem = JWURLHelper.sanitizePersistedURL(lastKnownURLBySiteId[site.id])
         let savedCfg = JWURLHelper.sanitizePersistedURL(site.lastKnownURL)
@@ -1890,6 +1901,7 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         errorOverlays.removeValue(forKey: siteId)?.removeFromSuperview()
         terminatedSiteIds.remove(siteId)
         detachedSiteIds.remove(siteId)
+        coolModeSettleWorkItems.removeValue(forKey: siteId)?.cancel()
         lastSiteActiveAt.removeValue(forKey: siteId)
         lastSiteStreamingAt.removeValue(forKey: siteId)
         lastActiveUptimeBySiteId.removeValue(forKey: siteId)
@@ -2168,6 +2180,21 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         let isAppActive = (UIApplication.shared.applicationState == .active)
         syncAllWebViewHostStates(appActive: isAppActive)
 
+        if curSite.coolMode && !curSite.hibernated {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                guard let self = self,
+                      UIApplication.shared.applicationState == .active,
+                      let s = self.site(forId: siteId),
+                      s.enabled, !s.hibernated, s.coolMode,
+                      let wv = self.webViews[siteId],
+                      !wv.isLoading else { return }
+                let wpid = JWBridgeWebViewContentPID(wv)
+                if wpid > 0 {
+                    self.dispatchCoolThrottlePIDs([wpid], enable: true, reason: "select:\(s.title)", forceLog: false)
+                }
+            }
+        }
+
         if triggerWaves {
             rebuildTabPills()
             schedulePostStateChangeProtectionWaves()
@@ -2340,7 +2367,7 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             let normBand = JWPriorityHelper.normalizeCustomBand(s.customBand)
             let unread = unreadSiteIds.contains(s.id)
             specs.append(PillSpec(site: s, active: active, badge: badge, normBand: normBand, unread: unread))
-            sigParts.append("\(s.id)|\(s.title)|\(active ? 1 : 0)|\(badge)|\(s.isIsolatedStore ? 1 : 0)|\(s.hibernated ? 1 : 0)|\(normBand)|\(unread ? 1 : 0)")
+            sigParts.append("\(s.id)|\(s.title)|\(active ? 1 : 0)|\(badge)|\(s.isIsolatedStore ? 1 : 0)|\(s.hibernated ? 1 : 0)|\(normBand)|\(unread ? 1 : 0)|\(s.coolMode ? 1 : 0)")
         }
 
         let newSig = sigParts.joined(separator: ";")
@@ -2363,7 +2390,8 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
                     isolated: spec.site.isIsolatedStore,
                     hibernated: spec.site.hibernated,
                     customBand: spec.normBand,
-                    unread: spec.unread
+                    unread: spec.unread,
+                    coolMode: spec.site.coolMode
                 )
             }
             return
@@ -2384,7 +2412,8 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
                 isolated: spec.site.isIsolatedStore,
                 hibernated: spec.site.hibernated,
                 customBand: spec.normBand,
-                unread: spec.unread
+                unread: spec.unread,
+                coolMode: spec.site.coolMode
             )
             pill.addTarget(self, action: #selector(tabPillTapped(_:)), for: .touchUpInside)
             pill.onLongPress = { [weak self] pressedPill in
@@ -2453,6 +2482,121 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         )
     }
 
+    private func applyCoolModeJS(to webView: WKWebView, siteId: String, enabled: Bool) {
+        guard webViewPureStates[siteId] != true else { return }
+        let lit = enabled ? "true" : "false"
+        let js = "if(window.__jwSetCoolMode)window.__jwSetCoolMode(\(lit));"
+        webView.evaluateJavaScript(js, in: nil, in: .page, completionHandler: nil)
+    }
+
+    private func dispatchCoolThrottlePIDs(_ pids: [Int32], enable: Bool, reason: String, forceLog: Bool) {
+        var uniquePIDs: [Int32] = []
+        var seen: Set<Int32> = []
+        for p in pids where p > 0 {
+            if seen.insert(p).inserted {
+                uniquePIDs.append(p)
+            }
+        }
+        guard !uniquePIDs.isEmpty else { return }
+        let modeArg = enable ? "on" : "off"
+        let pidArgs = uniquePIDs.map { "\($0)" }
+
+        protectQueue.async {
+            var code: Int32 = -1
+            let out = JWBridgeRunJetWebCtl(["--throttle", modeArg] + pidArgs, &code)
+            let compact = out.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "\n", with: " | ")
+            let hasTransition = compact.contains("COOL_ON")
+                || compact.contains("COOL_OFF")
+                || compact.contains("COOL_ERR")
+            if forceLog || code != 0 || hasTransition {
+                DispatchQueue.main.async {
+                    JWLog("COOL", "throttle mode=\(modeArg) reason=\(reason) rc=\(code) -> \(compact.isEmpty ? "(empty)" : compact)")
+                }
+            }
+        }
+    }
+
+    private func scheduleCoolThrottleAfterLoad(forSiteId siteId: String, reason: String) {
+        guard !siteId.isEmpty else { return }
+        coolModeSettleWorkItems.removeValue(forKey: siteId)?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.coolModeSettleWorkItems.removeValue(forKey: siteId)
+            guard let s = self.site(forId: siteId),
+                  s.enabled, !s.hibernated, s.coolMode,
+                  let wv = self.webViews[siteId],
+                  !wv.isLoading else { return }
+            self.applyCoolModeJS(to: wv, siteId: siteId, enabled: true)
+            let wpid = JWBridgeWebViewContentPID(wv)
+            if wpid > 0 {
+                self.dispatchCoolThrottlePIDs([wpid], enable: true, reason: reason, forceLog: true)
+            }
+        }
+        coolModeSettleWorkItems[siteId] = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: item)
+    }
+
+    private func syncCoolModeThrottlesForAwakeSites(reason: String, forceLog: Bool) {
+        var pids: [Int32] = []
+        for s in awakeSites() where s.coolMode {
+            guard let wv = webViews[s.id], !wv.isLoading else { continue }
+            let wpid = JWBridgeWebViewContentPID(wv)
+            if wpid > 0 {
+                pids.append(wpid)
+            }
+        }
+        if !pids.isEmpty {
+            dispatchCoolThrottlePIDs(pids, enable: true, reason: reason, forceLog: forceLog)
+        }
+    }
+
+    private func applyCoolModeChange(forSiteId siteId: String, showToast: Bool) {
+        guard let curSite = site(forId: siteId) else { return }
+        let enabled = curSite.coolMode
+        let title = curSite.title
+        coolModeSettleWorkItems.removeValue(forKey: siteId)?.cancel()
+
+        let wv = webViews[siteId]
+        let wpid = JWBridgeWebViewContentPID(wv)
+        JWLog("COOL", "Toggled site=\(title) coolMode=\(enabled) pure=\(curSite.pureMode) webPID=\(wpid)")
+
+        if let wv = wv, !curSite.hibernated {
+            applyCoolModeJS(to: wv, siteId: siteId, enabled: enabled)
+            if wpid > 0 {
+                if enabled && wv.isLoading {
+                    scheduleCoolThrottleAfterLoad(forSiteId: siteId, reason: "toggle-wait-load:\(title)")
+                } else {
+                    dispatchCoolThrottlePIDs([wpid], enable: enabled, reason: "toggle:\(title)", forceLog: true)
+                }
+            }
+        }
+        rebuildTabPills()
+
+        if showToast {
+            let toastText: String
+            if enabled {
+                toastText = curSite.pureMode
+                    ? "「\(title)」已开启冷静模式（纯净模式：仅小核调度）"
+                    : "「\(title)」已开启冷静节能（小核调度+30帧）"
+            } else {
+                toastText = "「\(title)」已恢复全速性能"
+            }
+            showTopGlassToast(
+                symbol: enabled ? "snowflake" : "flame.fill",
+                tint: enabled ? .systemTeal : .systemOrange,
+                text: toastText
+            )
+        }
+    }
+
+    private func toggleSiteCoolMode(siteId: String) {
+        guard let idx = config.sites.firstIndex(where: { $0.id == siteId }) else { return }
+        config.sites[idx].coolMode.toggle()
+        config.save()
+        applyCoolModeChange(forSiteId: siteId, showToast: true)
+    }
+
     private func autoHibernateTrailingText(for site: SiteItem) -> String {
         if site.autoHibernateExempt {
             return "已开启"
@@ -2505,6 +2649,10 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             chips.append(JWGlassChipItem(symbol: "lock.shield.fill", text: "独立空间", tint: .systemTeal))
         } else {
             chips.append(JWGlassChipItem(symbol: "person.2.fill", text: "共享空间", tint: .secondaryLabel))
+        }
+
+        if targetSite.coolMode {
+            chips.append(JWGlassChipItem(symbol: "snowflake", text: "冷静节能", tint: .systemTeal))
         }
 
         if targetSite.pureMode {
@@ -2628,6 +2776,14 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             bypassIgnored: runtime.lockdownBypassDetected
         )
         let configGroup: [JWGlassRowItem] = [
+            JWGlassRowItem(
+                symbol: "snowflake",
+                tint: targetSite.coolMode ? .systemTeal : .secondaryLabel,
+                title: "冷静节能模式（小核+30帧）",
+                trailingText: targetSite.coolMode ? "已开启" : "已关闭"
+            ) { [weak self] in
+                self?.toggleSiteCoolMode(siteId: targetSite.id)
+            },
             JWGlassRowItem(
                 symbol: "leaf.fill",
                 tint: targetSite.pureMode ? .systemGreen : .secondaryLabel,
@@ -2993,7 +3149,8 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
                 notifyEnabled: site.notifyEnabled,
                 autoHibernateExempt: site.autoHibernateExempt,
                 lockdownMode: site.lockdownMode,
-                pureMode: site.pureMode
+                pureMode: site.pureMode,
+                coolMode: site.coolMode
             )
             self.config.sites.append(clone)
             self.config.selectedSiteId = clone.id
@@ -3096,6 +3253,14 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             bypassIgnored: runtime.lockdownBypassDetected
         )
         let sitePolicyGroup: [JWGlassRowItem] = [
+            JWGlassRowItem(
+                symbol: "snowflake",
+                tint: curSite.coolMode ? .systemTeal : .secondaryLabel,
+                title: "冷静节能模式（小核+30帧）",
+                trailingText: curSite.coolMode ? "已开启" : "已关闭"
+            ) { [weak self] in
+                self?.toggleSiteCoolMode(siteId: siteId)
+            },
             JWGlassRowItem(
                 symbol: "leaf.fill",
                 tint: curSite.pureMode ? .systemGreen : .secondaryLabel,
@@ -3581,10 +3746,11 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             )
             let ldmTag = siteLocked ? "🔒锁定" : "⚡️豁免"
             let pureTag = s.pureMode ? " 🍃纯净" : ""
+            let coolTag = s.coolMode ? " 🧊冷静" : ""
             let notifyBadge = s.notifyEnabled ? "🔔" : "🔕"
             let exemptBadge = s.autoHibernateExempt ? " 📌免眠" : ""
             let recMark = terminatedSiteIds.contains(s.id) ? " [曾被回收]" : ""
-            lines.append("站点[\(stateLabel)]: \(s.title) \(notifyBadge)\(exemptBadge)\(pureTag) | \(ldmTag) | \(bandLabel) | \(JWDataStoreHelper.shortBadge(for: s.dataStoreId)) | WebPID=\(wpid) NetPID=\(npid) GPUPID=\(gpid) | 实测=\(st?.band ?? -1)档 内存=\(st?.footprintMB ?? 0)MB\(recMark)")
+            lines.append("站点[\(stateLabel)]: \(s.title) \(notifyBadge)\(exemptBadge)\(pureTag)\(coolTag) | \(ldmTag) | \(bandLabel) | \(JWDataStoreHelper.shortBadge(for: s.dataStoreId)) | WebPID=\(wpid) NetPID=\(npid) GPUPID=\(gpid) | 实测=\(st?.band ?? -1)档 内存=\(st?.footprintMB ?? 0)MB\(recMark)")
         }
         lines.append("======================")
         return lines.joined(separator: "\n")
@@ -3705,6 +3871,7 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             self.scheduleApplyProtectionAsync(logEvenIfUnchanged: false) { [weak self] _ in
                 self?.evaluateProactiveMemoryMaintenanceOnMainThread()
             }
+            self.syncCoolModeThrottlesForAwakeSites(reason: "fg-patrol", forceLog: false)
         }
         timer.tolerance = 9.0
         fgProtectTimer = timer
@@ -4298,6 +4465,10 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         rebuildTabPills()
         startForegroundProtectTimer()
         schedulePostStateChangeProtectionWaves()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self = self, UIApplication.shared.applicationState == .active else { return }
+            self.syncCoolModeThrottlesForAwakeSites(reason: "enter-fg", forceLog: false)
+        }
     }
 
     @objc private func appDidReceiveMemoryWarning() {
@@ -4757,6 +4928,13 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         if let sid = siteId(for: webView) {
             hideErrorOverlay(forSiteId: sid)
+            if let s = site(forId: sid), s.coolMode {
+                coolModeSettleWorkItems.removeValue(forKey: sid)?.cancel()
+                let wpid = JWBridgeWebViewContentPID(webView)
+                if wpid > 0 {
+                    dispatchCoolThrottlePIDs([wpid], enable: false, reason: "nav-boost:\(s.title)", forceLog: false)
+                }
+            }
         }
         refreshRuntimeWebPIDMap()
         scheduleApplyProtectionAsync(completion: nil)
@@ -4780,6 +4958,9 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         if let sid = sid {
             terminatedSiteIds.remove(sid)
             hideErrorOverlay(forSiteId: sid)
+            if let s = site(forId: sid), s.coolMode {
+                scheduleCoolThrottleAfterLoad(forSiteId: sid, reason: "didFinish:\(s.title)")
+            }
         }
         if webView === webViews[config.selectedSiteId] {
             progressView.isHidden = true
@@ -4812,9 +4993,13 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         if webView === webViews[config.selectedSiteId] {
             progressView.isHidden = true
         }
+        let sid = siteId(for: webView)
+        if !webView.isLoading, let sid = sid, let s = site(forId: sid), s.coolMode {
+            scheduleCoolThrottleAfterLoad(forSiteId: sid, reason: "nav-end:\(s.title)")
+        }
         let nsErr = error as NSError
         guard !HubViewController.shouldIgnoreNavigationError(nsErr) else { return }
-        let sTitle = siteId(for: webView).flatMap { site(forId: $0)?.title } ?? "?"
+        let sTitle = sid.flatMap { site(forId: $0)?.title } ?? "?"
         JWLog("NAV-FAIL", "didFail site=\(sTitle) domain=\(nsErr.domain) code=\(nsErr.code) desc=\(nsErr.localizedDescription)")
         if webView.url == nil || webView.url?.absoluteString == "about:blank" || ErrorOverlayView.isSSLError(nsErr) {
             showErrorOverlay(for: webView, error: nsErr, customTitle: nil, customDetail: nil)
@@ -4829,6 +5014,9 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         let nsErr = error as NSError
         let sid = siteId(for: webView)
         let sTitle = sid.flatMap { site(forId: $0)?.title } ?? "?"
+        if !webView.isLoading, let sid = sid, let s = site(forId: sid), s.coolMode {
+            scheduleCoolThrottleAfterLoad(forSiteId: sid, reason: "nav-end:\(s.title)")
+        }
 
         if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
             if let sid = sid,

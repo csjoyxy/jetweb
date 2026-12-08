@@ -24,6 +24,12 @@
  *      以 uid=0 发送 WebKit 原生 MemoryPressureHandler 通知（org.WebKit.memoryWarning / org.WebKit.lowMemory），
  *      在不重载网页、不丢 DOM/WebSocket/输入草稿的前提下，强制渲染进程同步清理 BFCache、已解码位图缓存、
  *      字体/CSS/选择器缓冲与空闲 FastMalloc 脏页归还内核，并实测前后物理内存差值。
+ *   6. --release <pid1> [pid2 ...]
+ *      关闭 elevated inactive Jetsam 地板保护并将后台进程平滑释放回 0 档，用于全休眠场景节能。
+ *   7. --throttle <on|off> <pid1> [pid2 ...]
+ *      针对单站点开启「冷静节能模式」时，以 uid=0 通过 setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG)
+ *      严格仅将 WebContent 渲染进程调度至能效小核并限制 Turnstile 升频（绝不节流 Host/Networking/GPU），
+ *      并通过 proc_pidinfo(PROC_PIDT_SHORTBSDINFO) 实测回读 EXT_DARWINBG / DARWINBG 内核标志位。
  */
 
 #include <stdio.h>
@@ -88,6 +94,36 @@ struct rusage_info_v4 {
 };
 #endif
 extern int proc_pid_rusage(int pid, int flavor, rusage_info_t *buffer);
+
+#ifndef PRIO_DARWIN_PROCESS
+#define PRIO_DARWIN_PROCESS 4
+#endif
+#ifndef PRIO_DARWIN_BG
+#define PRIO_DARWIN_BG 0x1000
+#endif
+
+#define JW_PROC_PIDT_SHORTBSDINFO  13
+#define JW_PROC_FLAG_DARWINBG      0x8000U
+#define JW_PROC_FLAG_EXT_DARWINBG  0x10000U
+
+typedef struct jw_proc_bsdshortinfo {
+    uint32_t pbsi_pid;
+    uint32_t pbsi_ppid;
+    uint32_t pbsi_pgid;
+    uint32_t pbsi_status;
+    char     pbsi_comm[16];
+    uint32_t pbsi_flags;
+    uint32_t pbsi_uid;
+    uint32_t pbsi_gid;
+    uint32_t pbsi_ruid;
+    uint32_t pbsi_rgid;
+    uint32_t pbsi_svuid;
+    uint32_t pbsi_svgid;
+    uint32_t pbsi_rfu;
+} jw_proc_bsdshortinfo_t;
+
+_Static_assert(sizeof(jw_proc_bsdshortinfo_t) == 64, "jw_proc_bsdshortinfo_t ABI mismatch");
+extern int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int buffersize);
 
 /* Exact XNU bsd/sys/kern_memorystatus.h constants (verified on xnu-8796.101.5 / iOS 16.4.1) */
 #define MEMORYSTATUS_CMD_GET_PRIORITY_LIST                        1
@@ -692,6 +728,92 @@ static int run_memory_trim(int is_deep, int pid_argc, char *pid_argv[]) {
     return 0;
 }
 
+static int read_darwinbg_flags(pid_t pid, int *out_ext_bg, int *out_int_bg) {
+    if (pid <= 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    jw_proc_bsdshortinfo_t sbi;
+    memset(&sbi, 0, sizeof(sbi));
+    int rc = proc_pidinfo((int)pid, JW_PROC_PIDT_SHORTBSDINFO, 0, &sbi, (int)sizeof(sbi));
+    if (rc != (int)sizeof(sbi)) {
+        if (rc >= 0) errno = EIO;
+        return -1;
+    }
+    if (out_ext_bg) {
+        *out_ext_bg = (sbi.pbsi_flags & JW_PROC_FLAG_EXT_DARWINBG) ? 1 : 0;
+    }
+    if (out_int_bg) {
+        *out_int_bg = (sbi.pbsi_flags & JW_PROC_FLAG_DARWINBG) ? 1 : 0;
+    }
+    return 0;
+}
+
+static int run_cpu_throttle(int enable, int pid_argc, char *pid_argv[]) {
+    pid_t seen[JW_MAX_TRIM_PIDS];
+    int seen_count = 0;
+
+    for (int i = 0; i < pid_argc; i++) {
+        pid_t pid = 0;
+        int unused_band = 0;
+        if (parse_pid_spec(pid_argv[i], 0, &pid, &unused_band) != 0) continue;
+
+        int dup = 0;
+        for (int k = 0; k < seen_count; k++) {
+            if (seen[k] == pid) {
+                dup = 1;
+                break;
+            }
+        }
+        if (dup) continue;
+        if (seen_count < JW_MAX_TRIM_PIDS) {
+            seen[seen_count++] = pid;
+        }
+
+        int pid_i = (int)pid;
+        char path[PROC_PIDPATHINFO_MAXSIZE] = {0};
+        if (proc_pidpath(pid_i, path, sizeof(path)) <= 0) {
+            printf("GONE pid=%d\n", pid_i);
+            continue;
+        }
+        jw_target_kind_t kind = classify_allowed_path(path);
+        if (kind == JW_TARGET_INVALID) {
+            printf("SKIP_PATH pid=%d\n", pid_i);
+            continue;
+        }
+        if (kind != JW_TARGET_WEBCONTENT) {
+            printf("SKIP_KIND pid=%d kind=%d\n", pid_i, (int)kind);
+            continue;
+        }
+
+        int before_ext = -1;
+        int before_int = -1;
+        int read_before_ok = (read_darwinbg_flags(pid, &before_ext, &before_int) == 0);
+        if (read_before_ok && before_ext == enable) {
+            printf("COOL_KEEP pid=%d ext=%d int=%d\n", pid_i, before_ext, before_int);
+            continue;
+        }
+
+        errno = 0;
+        int rc = setpriority(PRIO_DARWIN_PROCESS, (id_t)pid, enable ? PRIO_DARWIN_BG : 0);
+        int saved_err = (rc != 0) ? errno : 0;
+
+        int after_ext = -1;
+        int after_int = -1;
+        (void)read_darwinbg_flags(pid, &after_ext, &after_int);
+
+        if (rc == 0) {
+            printf("%s pid=%d before=%d after=%d int=%d\n",
+                   enable ? "COOL_ON" : "COOL_OFF",
+                   pid_i, before_ext, after_ext, after_int);
+        } else {
+            printf("COOL_ERR pid=%d mode=%s before=%d after=%d errno=%d\n",
+                   pid_i, enable ? "on" : "off", before_ext, after_ext, saved_err);
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char *argv[]) {
     if (argc >= 2 && strcmp(argv[1], "--probe") == 0) {
         return (JW_GETEUID() == 0) ? 0 : 2;
@@ -843,9 +965,22 @@ int main(int argc, char *argv[]) {
         return 0;
     }
 
+    if (argc >= 4 && strcmp(argv[1], "--throttle") == 0) {
+        int enable = -1;
+        if (strcmp(argv[2], "on") == 0) {
+            enable = 1;
+        } else if (strcmp(argv[2], "off") == 0) {
+            enable = 0;
+        } else {
+            fprintf(stderr, "ERR invalid_throttle_mode mode=%s\n", argv[2]);
+            return 1;
+        }
+        return run_cpu_throttle(enable, argc - 3, &argv[3]);
+    }
+
     fprintf(stderr,
             "Usage: jetwebctl --probe | --query <pids...> | --trim <gentle|deep> [pids...] | "
-            "--apply <band> <max_mb> <pids...> | --release <pids...> | "
+            "--apply <band> <max_mb> <pids...> | --release <pids...> | --throttle <on|off> <pids...> | "
             "--bg-guard <band> <max_mb> <epoch_file> <epoch> <host_pid> <log_file|-> <pids...>\n");
     return 1;
 }

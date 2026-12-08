@@ -28,6 +28,7 @@ final class HubRuntimeState: ObservableObject {
     var onNotificationPolicyChanged: (() -> Void)?
     var onIdleHibernatePolicyChanged: (() -> Void)?
     var onLockdownPolicyChanged: (() -> Void)?
+    var onCoolModeChanged: ((String) -> Void)?
     var buildDiagnosticHeader: (() -> String)?
 }
 
@@ -629,6 +630,10 @@ struct SettingsDrawerView: View {
                                             miniTagPill(symbol: "bell.fill", text: "通知", role: .cobalt)
                                         }
 
+                                        if site.enabled && site.coolMode {
+                                            miniTagPill(symbol: "snowflake", text: "冷静节能", role: .teal)
+                                        }
+
                                         if site.enabled && site.autoHibernateExempt {
                                             miniTagPill(symbol: "pin.fill", text: "免休眠", role: .amber)
                                         }
@@ -959,6 +964,7 @@ struct AddSiteSheet: View {
     @State private var customBand: Int = 0
     @State private var notifyEnabled: Bool = true
     @State private var autoHibernateExempt: Bool = false
+    @State private var coolMode: Bool = false
     @State private var lockdownMode: String = JWConstants.siteLockdownInherit
     @State private var appearanceMode: String = JWConstants.appearanceInherit
     @State private var showingInvalidURLAlert = false
@@ -1005,9 +1011,10 @@ struct AddSiteSheet: View {
                     ))
                 }
 
-                Section(header: Text("通知、免休眠、锁定防护与外观")) {
+                Section(header: Text("通知、免休眠、节能、锁定防护与外观")) {
                     Toggle("🔔 接收此站点新消息通知", isOn: $notifyEnabled)
                     Toggle("📌 免自动休眠（常驻白名单）", isOn: $autoHibernateExempt)
+                    Toggle("🧊 冷静节能模式（小核+30帧防发热）", isOn: $coolMode)
                     Picker("锁定模式策略", selection: $lockdownMode) {
                         Text("跟随全局").tag(JWConstants.siteLockdownInherit)
                         Text("⚡️ 信任豁免（满血运行）").tag(JWConstants.siteLockdownExempt)
@@ -1071,12 +1078,13 @@ struct AddSiteSheet: View {
             hibernated: false,
             notifyEnabled: notifyEnabled,
             autoHibernateExempt: autoHibernateExempt,
-            lockdownMode: lockdownMode
+            lockdownMode: lockdownMode,
+            coolMode: coolMode
         )
         config.sites.append(item)
         config.selectedSiteId = item.id
         config.save()
-        JWLog("STORE", "Added site=\(item.title) isolated=\(useIsolatedStore) customBand=\(item.customBand) notify=\(notifyEnabled) exempt=\(autoHibernateExempt) lockdown=\(lockdownMode)")
+        JWLog("STORE", "Added site=\(item.title) isolated=\(useIsolatedStore) customBand=\(item.customBand) notify=\(notifyEnabled) exempt=\(autoHibernateExempt) cool=\(coolMode) lockdown=\(lockdownMode)")
         runtime.onSyncStructure?(item.id)
         presentationMode.wrappedValue.dismiss()
     }
@@ -1192,13 +1200,24 @@ struct SiteDetailView: View {
                 }
 
                 Section(
-                    header: Text("通知、内存释放、锁定防护与外观"),
-                    footer: Text("默认已采用零前台观察器的极速兼容引擎；如遇特殊网页，也可开启「🍃 纯净原生模式」彻底关闭全部辅助脚本，100% 等同自带 Safari。")
+                    header: Text("通知、节能、释放、锁定防护与外观"),
+                    footer: Text("默认已采用零前台观察器的极速兼容引擎；开启「🧊 冷静节能模式」会在网页加载完成后自动将渲染进程调度至能效小核并软限 30 帧（即时生效，无需重载，适合重型站点降温省电）；如遇特殊网页，也可开启「🍃 纯净原生模式」彻底关闭全部辅助脚本。")
                 ) {
+                    Toggle("🧊 冷静节能模式（小核+30帧防发热）", isOn: Binding(
+                        get: { config.sites[idx].coolMode },
+                        set: { newVal in
+                            guard let i = siteIndex else { return }
+                            config.sites[i].coolMode = newVal
+                            config.save()
+                            runtime.onCoolModeChanged?(siteId)
+                        }
+                    ))
+
                     Toggle("🍃 纯净原生模式（零辅助脚本注入）", isOn: Binding(
                         get: { config.sites[idx].pureMode },
                         set: { newVal in
-                            config.sites[idx].pureMode = newVal
+                            guard let i = siteIndex else { return }
+                            config.sites[i].pureMode = newVal
                             config.save()
                             runtime.onSyncStructure?(config.selectedSiteId)
                         }
@@ -1207,7 +1226,8 @@ struct SiteDetailView: View {
                     Toggle("🔔 接收此站点新消息通知", isOn: Binding(
                         get: { config.sites[idx].notifyEnabled },
                         set: { newVal in
-                            config.sites[idx].notifyEnabled = newVal
+                            guard let i = siteIndex else { return }
+                            config.sites[i].notifyEnabled = newVal
                             config.save()
                             runtime.onNotificationPolicyChanged?()
                         }
@@ -1216,7 +1236,8 @@ struct SiteDetailView: View {
                     Toggle("📌 免自动休眠（常驻白名单）", isOn: Binding(
                         get: { config.sites[idx].autoHibernateExempt },
                         set: { newVal in
-                            config.sites[idx].autoHibernateExempt = newVal
+                            guard let i = siteIndex else { return }
+                            config.sites[i].autoHibernateExempt = newVal
                             config.save()
                             runtime.onIdleHibernatePolicyChanged?()
                         }
@@ -1225,7 +1246,8 @@ struct SiteDetailView: View {
                     Picker("锁定模式策略", selection: Binding(
                         get: { JWLockdownHelper.normalizeSite(config.sites[idx].lockdownMode) },
                         set: { newMode in
-                            config.sites[idx].lockdownMode = JWLockdownHelper.normalizeSite(newMode)
+                            guard let i = siteIndex else { return }
+                            config.sites[i].lockdownMode = JWLockdownHelper.normalizeSite(newMode)
                             config.save()
                             runtime.onLockdownPolicyChanged?()
                         }
@@ -1238,7 +1260,8 @@ struct SiteDetailView: View {
                     Picker("外观模式", selection: Binding(
                         get: { JWAppearanceHelper.normalizeSite(config.sites[idx].appearanceMode) },
                         set: { newMode in
-                            config.sites[idx].appearanceMode = newMode
+                            guard let i = siteIndex else { return }
+                            config.sites[i].appearanceMode = newMode
                             config.save()
                             runtime.onUpdateAppearance?()
                         }
@@ -1337,7 +1360,8 @@ struct SiteDetailView: View {
             notifyEnabled: site.notifyEnabled,
             autoHibernateExempt: site.autoHibernateExempt,
             lockdownMode: site.lockdownMode,
-            pureMode: site.pureMode
+            pureMode: site.pureMode,
+            coolMode: site.coolMode
         )
         config.sites.append(clone)
         config.selectedSiteId = clone.id
@@ -1434,7 +1458,7 @@ enum LogFilterCategory: String, CaseIterable, Identifiable {
         case .all:
             return true
         case .jetsam:
-            return line.contains("[JETSAM]") || line.contains("[LOCKDOWN]") || line.contains("[MEM-TRIM]") || line.contains("[HIBERNATE]") || line.contains("[NOTIFY]") || line.contains("[BG]") || line.contains("[BG-GUARD]") || line.contains("[FG]") || line.contains("[MEM-WARN]") || line.contains("[BOOT]")
+            return line.contains("[JETSAM]") || line.contains("[COOL]") || line.contains("[LOCKDOWN]") || line.contains("[MEM-TRIM]") || line.contains("[HIBERNATE]") || line.contains("[NOTIFY]") || line.contains("[BG]") || line.contains("[BG-GUARD]") || line.contains("[FG]") || line.contains("[MEM-WARN]") || line.contains("[BOOT]")
         case .web:
             return line.contains("[WEBKIT]") || line.contains("[LOCKDOWN]") || line.contains("[NAV]") || line.contains("[NAV-FAIL]") || line.contains("[TERM]") || line.contains("[JS-ERR]")
         case .auth:
@@ -1598,7 +1622,7 @@ struct DiagnosticLogView: View {
         if line.contains("[LOCKDOWN]") {
             return Color(JWGlassPalette.foreground(for: .cobalt))
         }
-        if line.contains("[MEM-TRIM]") || line.contains("[HIBERNATE]") {
+        if line.contains("[MEM-TRIM]") || line.contains("[HIBERNATE]") || line.contains("[COOL]") {
             return Color(JWGlassPalette.foreground(for: .teal))
         }
         if line.contains("[BG-GUARD]") || line.contains("[JETSAM]") {

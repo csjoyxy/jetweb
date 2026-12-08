@@ -2360,4 +2360,102 @@ enum WebScripts {
             in: .page
         )
     }
+
+    /// Per-site 30fps soft requestAnimationFrame cap for Cool Power Mode.
+    /// Zero DOM observers, zero innerHTML (Trusted-Types CSP safe), live toggleable via window.__jwSetCoolMode(bool).
+    static func coolModeFrameLimiterScript(initialEnabled: Bool) -> WKUserScript {
+        let initLit = initialEnabled ? "true" : "false"
+        let js = """
+        (function(){
+        'use strict';
+        var g=typeof globalThis!=='undefined'?globalThis:window;
+        if(!g||g.__jwCoolInstalled)return;
+        if(typeof g.requestAnimationFrame!=='function'||typeof g.cancelAnimationFrame!=='function')return;
+        g.__jwCoolInstalled=true;
+        var origRAF=g.requestAnimationFrame.bind(g);
+        var origCAF=g.cancelAnimationFrame.bind(g);
+        var coolEnabled=\(initLit);
+        var MIN_INTERVAL=30;
+        var nextSynthId=0x40000000;
+        var queue=[];
+        var queuedMap=Object.create(null);
+        var pendingNativeId=0;
+        var lastDispatchTs=0;
+
+        function scheduleFlush(){
+          if(pendingNativeId===0){
+            pendingNativeId=origRAF(onFrame);
+          }
+        }
+
+        function onFrame(ts){
+          pendingNativeId=0;
+          if(queue.length===0)return;
+          if(coolEnabled&&lastDispatchTs>0&&(ts-lastDispatchTs)<MIN_INTERVAL){
+            pendingNativeId=origRAF(onFrame);
+            return;
+          }
+          lastDispatchTs=ts;
+          var batch=queue;
+          queue=[];
+          for(var i=0;i<batch.length;i++){
+            var item=batch[i];
+            if(queuedMap[item.id]===item){
+              delete queuedMap[item.id];
+            }
+            if(item.cancelled)continue;
+            try{
+              item.cb(ts);
+            }catch(err){
+              (function(e){setTimeout(function(){throw e;},0);})(err);
+            }
+          }
+        }
+
+        g.requestAnimationFrame=function requestAnimationFrame(cb){
+          if(typeof cb!=='function'){
+            return origRAF(cb);
+          }
+          if(!coolEnabled&&queue.length===0){
+            return origRAF(cb);
+          }
+          var id=nextSynthId++;
+          if(nextSynthId>=0x7ffffff0){
+            nextSynthId=0x40000000;
+          }
+          var entry={id:id,cb:cb,cancelled:false};
+          queuedMap[id]=entry;
+          queue.push(entry);
+          scheduleFlush();
+          return id;
+        };
+
+        g.cancelAnimationFrame=function cancelAnimationFrame(id){
+          if(id!=null&&queuedMap[id]){
+            queuedMap[id].cancelled=true;
+            delete queuedMap[id];
+            return;
+          }
+          origCAF(id);
+        };
+
+        g.__jwSetCoolMode=function(enabled){
+          coolEnabled=!!enabled;
+          if(!coolEnabled&&queue.length>0&&pendingNativeId===0){
+            scheduleFlush();
+          }
+        };
+
+        g.__jwIsCoolMode=function(){
+          return coolEnabled;
+        };
+        })();
+        """
+        return WKUserScript(
+            source: js,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false,
+            in: .page
+        )
+    }
 }
