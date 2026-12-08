@@ -415,6 +415,7 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
 
     private let protectQueue = DispatchQueue(label: "com.lili.jetweb.protect")
     private let trustEvalQueue = DispatchQueue(label: "com.lili.jetweb.trust")
+    private var cssFetchSession: URLSession?
     private var bgTask: UIBackgroundTaskIdentifier = .invalid
     private var bgEpoch: UInt = 1
     private var fgProtectTimer: Timer?
@@ -470,6 +471,7 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         pendingWaveDebounceWorkItem?.cancel()
         pendingURLPersistWorkItem?.cancel()
         toastHideWorkItem?.cancel()
+        cssFetchSession?.invalidateAndCancel()
         NotificationCenter.default.removeObserver(self)
         for sid in Array(webViews.keys) {
             teardownWebView(forSiteId: sid)
@@ -1700,8 +1702,8 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         cfg.defaultWebpagePreferences.allowsContentJavaScript = true
         cfg.defaultWebpagePreferences.preferredContentMode = .mobile
         JWBridgeApplyWebpageLockdownPreference(cfg.defaultWebpagePreferences, lockdownOn)
-        let unlockedCount = lockdownOn ? 0 : Int(JWBridgeUnlockExperimentalWebKitFeatures(cfg.preferences))
-        if !lockdownOn && !HubViewController.didLogUnlockedWebKitFeatures {
+        let unlockedCount = (lockdownOn || isPure) ? 0 : Int(JWBridgeUnlockExperimentalWebKitFeatures(cfg.preferences))
+        if !lockdownOn && !isPure && !HubViewController.didLogUnlockedWebKitFeatures {
             HubViewController.didLogUnlockedWebKitFeatures = true
             let keys = JWBridgeLastUnlockedExperimentalFeatureKeys().joined(separator: ", ")
             JWLog("WEBKIT", "Unlocked \(unlockedCount) features: [\(keys)]")
@@ -3591,17 +3593,29 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     // MARK: - Jetsam Protection Engine, Lossless Memory Trim & Detached Background Guard
 
     private func currentLiveMemorySnapshot() -> (totalMB: Int, maxAwakeTabMB: Int, maxBgTabMB: Int) {
+        var countedPIDs: Set<Int32> = []
         let selfPid = getpid()
-        var total = max(0, lastProcStatuses[selfPid]?.footprintMB ?? 0)
+        var total = 0
+        if selfPid > 0 && countedPIDs.insert(selfPid).inserted {
+            total += max(0, lastProcStatuses[selfPid]?.footprintMB ?? 0)
+        }
         var maxTab = 0
         var maxBg = 0
         for s in awakeSites() {
-            let pid = JWBridgeWebViewContentPID(webViews[s.id])
+            let wv = webViews[s.id]
+            let pid = JWBridgeWebViewContentPID(wv)
             let mb = (pid > 0) ? max(0, lastProcStatuses[pid]?.footprintMB ?? 0) : 0
-            total += mb
+            if pid > 0 && countedPIDs.insert(pid).inserted {
+                total += mb
+            }
             if mb > maxTab { maxTab = mb }
             if s.id != config.selectedSiteId && mb > maxBg {
                 maxBg = mb
+            }
+            for auxPid in [JWBridgeWebViewNetworkingPID(wv), JWBridgeWebViewGPUPID(wv)] where auxPid > 0 {
+                if countedPIDs.insert(auxPid).inserted {
+                    total += max(0, lastProcStatuses[auxPid]?.footprintMB ?? 0)
+                }
             }
         }
         return (total, maxTab, maxBg)
@@ -3839,6 +3853,7 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             }
             JWBridgeTrimWebViewMemory(wv, deep, suspendBgMedia && isHiddenTab)
         }
+        cssFetchSession?.configuration.urlCache?.removeAllCachedResponses()
         JWBridgeReleaseHostMemory()
 
         let preSnap = currentLiveMemorySnapshot()
@@ -3918,11 +3933,17 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
 
         guard config.autoMemoryTrimEnabled, !isTrimmingMemory else { return }
         let now = ProcessInfo.processInfo.systemUptime
+        let ramMB = Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024))
         let softTabMB = max(210, Int(Double(config.maxMemoryMB) * 0.72))
+        let deepTotalMB = (ramMB > 0 && ramMB <= 4600) ? 900 : 1120
+        let deepTabMB = max(460, Int(Double(config.maxMemoryMB) * 0.80))
         let runawayTabCap = max(780, config.maxMemoryMB + 200)
 
-        if (snap.maxBgTabMB > config.maxMemoryMB || snap.totalMB >= 1060 || snap.maxAwakeTabMB >= runawayTabCap)
-            && (now - lastAutoDeepTrimUptime) >= 40.0 {
+        let emergencyDeep = (snap.maxBgTabMB > config.maxMemoryMB || snap.maxAwakeTabMB >= runawayTabCap)
+        let routineDeep = (snap.totalMB >= deepTotalMB || snap.maxAwakeTabMB >= deepTabMB)
+
+        if (emergencyDeep && (now - lastAutoDeepTrimUptime) >= 40.0)
+            || (routineDeep && (now - lastAutoDeepTrimUptime) >= 75.0) {
             lastAutoDeepTrimUptime = now
             lastAutoTrimUptime = now
             performMemoryTrim(
@@ -4113,6 +4134,17 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         bgEpoch &+= 1
         let epoch = bgEpoch
         writeBgEpochToken(epoch)
+
+        if awakeSites().isEmpty {
+            let hostPidStr = "\(getpid())"
+            JWLog("BG", "No awake web tabs -> skipping --bg-guard & releasing host floor (reason=\(reason) epoch=\(epoch))")
+            protectQueue.async {
+                var rc: Int32 = -1
+                _ = JWBridgeRunJetWebCtl(["--release", hostPidStr], &rc)
+            }
+            return
+        }
+
         JWLog("BG", "Arming detached Jetsam guard reason=\(reason) epoch=\(epoch)")
 
         bgTask = UIApplication.shared.beginBackgroundTask(withName: "com.lili.jetweb.jetsamguard") { [weak self] in
@@ -4139,6 +4171,7 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
                 wv.evaluateJavaScript(js, in: nil, in: .page, completionHandler: nil)
                 JWBridgeTrimWebViewMemory(wv, useDeepBgTrim, false)
             }
+            cssFetchSession?.configuration.urlCache?.removeAllCachedResponses()
             JWBridgeReleaseHostMemory()
 
             let trimPIDs = collectTargetPIDStringsOnMainThread().queryPIDs
@@ -4288,6 +4321,7 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
                 detachedCount += 1
             }
         }
+        cssFetchSession?.configuration.urlCache?.removeAllCachedResponses()
         JWBridgeReleaseHostMemory()
 
         // Stage 2 & 3: Deep lossless WebKit trim -> LRU lowest-band emergency hibernation if still critical
@@ -4653,6 +4687,20 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         }
     }
 
+    private func getCSSFetchSession() -> URLSession {
+        if let existing = cssFetchSession { return existing }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = URLCache(memoryCapacity: 4 * 1024 * 1024, diskCapacity: 0, directory: nil)
+        cfg.requestCachePolicy = .returnCacheDataElseLoad
+        cfg.timeoutIntervalForRequest = 8.0
+        cfg.timeoutIntervalForResource = 10.0
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.httpShouldSetCookies = false
+        let s = URLSession(configuration: cfg)
+        cssFetchSession = s
+        return s
+    }
+
     private func handleNativeCSSFetchMessage(_ message: WKScriptMessage) {
         guard let dict = message.body as? [String: Any],
               let reqId = dict["id"] as? String,
@@ -4670,7 +4718,7 @@ final class HubViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
             req.setValue(ua, forHTTPHeaderField: "User-Agent")
         }
 
-        URLSession.shared.dataTask(with: req) { [weak webView] data, response, error in
+        getCSSFetchSession().dataTask(with: req) { [weak webView] data, response, error in
             guard let webView = webView else { return }
             var cssPayloadLit = "null"
             if error == nil,
